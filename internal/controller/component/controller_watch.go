@@ -198,24 +198,27 @@ func (r *Reconciler) listComponentsUsingTrait(ctx context.Context, obj client.Ob
 	logger := ctrl.LoggerFrom(ctx)
 	indexKey := traitKey(openchoreov1alpha1.TraitRefKindTrait, trait.Name)
 
+	// Keep going on a failed lookup: a map function has no retry, so a partial result is better
+	// than dropping the Components that use the Trait some other way.
+	var requests []reconcile.Request
 	var components openchoreov1alpha1.ComponentList
 	if err := r.List(ctx, &components,
 		client.InNamespace(trait.Namespace),
 		client.MatchingFields{traitsIndex: indexKey}); err != nil {
-		logger.Error(err, "Failed to list components for Trait", "trait", trait.Name)
-		return nil
+		logger.Error(err, "Failed to list components for Trait", "trait", trait.Name, "namespace", trait.Namespace)
+	} else {
+		requests = componentRequests(components.Items)
 	}
-	requests := componentRequests(components.Items)
 
 	var componentTypes openchoreov1alpha1.ComponentTypeList
 	if err := r.List(ctx, &componentTypes,
 		client.InNamespace(trait.Namespace),
 		client.MatchingFields{traitsIndex: indexKey}); err != nil {
-		logger.Error(err, "Failed to list component types embedding Trait", "trait", trait.Name)
-		return dedupeRequests(requests)
-	}
-	for i := range componentTypes.Items {
-		requests = append(requests, r.listComponentsForComponentType(ctx, &componentTypes.Items[i])...)
+		logger.Error(err, "Failed to list component types embedding Trait", "trait", trait.Name, "namespace", trait.Namespace)
+	} else {
+		for i := range componentTypes.Items {
+			requests = append(requests, r.listComponentsForComponentType(ctx, &componentTypes.Items[i])...)
+		}
 	}
 	return dedupeRequests(requests)
 }
@@ -228,13 +231,15 @@ func (r *Reconciler) listComponentsUsingClusterTrait(ctx context.Context, obj cl
 	logger := ctrl.LoggerFrom(ctx)
 	indexKey := traitKey(openchoreov1alpha1.TraitRefKindClusterTrait, clusterTrait.Name)
 
+	// As for Trait, keep going on a failed lookup instead of dropping the remaining users.
+	var requests []reconcile.Request
 	var components openchoreov1alpha1.ComponentList
 	if err := r.List(ctx, &components,
 		client.MatchingFields{traitsIndex: indexKey}); err != nil {
 		logger.Error(err, "Failed to list components for ClusterTrait", "clusterTrait", clusterTrait.Name)
-		return nil
+	} else {
+		requests = componentRequests(components.Items)
 	}
-	requests := componentRequests(components.Items)
 
 	var componentTypes openchoreov1alpha1.ComponentTypeList
 	if err := r.List(ctx, &componentTypes,

@@ -5,6 +5,8 @@ package component
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -12,12 +14,18 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	openchoreov1alpha1 "github.com/openchoreo/openchoreo/api/v1alpha1"
 )
 
 func watchTestReconciler(t *testing.T, objs ...client.Object) *Reconciler {
+	t.Helper()
+	return watchTestReconcilerWithInterceptor(t, interceptor.Funcs{}, objs...)
+}
+
+func watchTestReconcilerWithInterceptor(t *testing.T, funcs interceptor.Funcs, objs ...client.Object) *Reconciler {
 	t.Helper()
 	s := runtime.NewScheme()
 	if err := openchoreov1alpha1.AddToScheme(s); err != nil {
@@ -30,6 +38,7 @@ func watchTestReconciler(t *testing.T, objs ...client.Object) *Reconciler {
 		WithIndex(&openchoreov1alpha1.Component{}, traitsIndex, indexComponentTraits).
 		WithIndex(&openchoreov1alpha1.ComponentType{}, traitsIndex, indexComponentTypeTraits).
 		WithIndex(&openchoreov1alpha1.ClusterComponentType{}, traitsIndex, indexClusterComponentTypeTraits).
+		WithInterceptorFuncs(funcs).
 		Build()
 	return &Reconciler{Client: cli, Scheme: s}
 }
@@ -149,4 +158,45 @@ func TestListComponentsUsingClusterTraitSpansNamespacesAndTypes(t *testing.T) {
 	clusterTrait := &openchoreov1alpha1.ClusterTrait{ObjectMeta: metav1.ObjectMeta{Name: "rate-limiter"}}
 	assertRequests(t, r.listComponentsUsingClusterTrait(context.Background(), clusterTrait),
 		watchRequest("ns1", "direct"), watchRequest("ns2", "via-type"), watchRequest("ns3", "via-cluster-type"))
+}
+
+// failDirectTraitLookup fails only the List of Components by trait reference, leaving the
+// ComponentType and ClusterComponentType lookups working.
+var failDirectTraitLookup = interceptor.Funcs{
+	List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		if _, ok := list.(*openchoreov1alpha1.ComponentList); ok {
+			lo := &client.ListOptions{}
+			lo.ApplyOptions(opts)
+			if lo.FieldSelector != nil && strings.Contains(lo.FieldSelector.String(), traitsIndex) {
+				return errors.New("injected list failure")
+			}
+		}
+		return c.List(ctx, list, opts...)
+	},
+}
+
+func TestListComponentsUsingTraitContinuesAfterDirectLookupFails(t *testing.T) {
+	r := watchTestReconcilerWithInterceptor(t, failDirectTraitLookup,
+		watchComponentType("ns1", "web", openchoreov1alpha1.ComponentTypeTrait{Name: "autoscaler", InstanceName: "as"}),
+		watchComponent("ns1", "via-type", ctKind, "deployment/web"),
+	)
+	trait := &openchoreov1alpha1.Trait{ObjectMeta: metav1.ObjectMeta{Namespace: "ns1", Name: "autoscaler"}}
+	assertRequests(t, r.listComponentsUsingTrait(context.Background(), trait), watchRequest("ns1", "via-type"))
+}
+
+func TestListComponentsUsingClusterTraitContinuesAfterDirectLookupFails(t *testing.T) {
+	cct := &openchoreov1alpha1.ClusterComponentType{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc"},
+		Spec: openchoreov1alpha1.ClusterComponentTypeSpec{
+			WorkloadType: "deployment",
+			Traits:       []openchoreov1alpha1.ClusterComponentTypeTrait{{Name: "rate-limiter", InstanceName: "rl"}},
+		},
+	}
+	r := watchTestReconcilerWithInterceptor(t, failDirectTraitLookup,
+		cct,
+		watchComponent("ns3", "via-cluster-type", cctKind, "deployment/svc"),
+	)
+	clusterTrait := &openchoreov1alpha1.ClusterTrait{ObjectMeta: metav1.ObjectMeta{Name: "rate-limiter"}}
+	assertRequests(t, r.listComponentsUsingClusterTrait(context.Background(), clusterTrait),
+		watchRequest("ns3", "via-cluster-type"))
 }
